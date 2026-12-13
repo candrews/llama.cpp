@@ -298,17 +298,21 @@ size_t vk_tensor_offset(const ggml_tensor * tensor) {
     return (uint8_t *) tensor->data - (uint8_t *) vk_ptr_base;
 }
 
-size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
+size_t ggml_vk_tensor_buffer_offset(const vk_device & device, const ggml_tensor * t) {
     // vk_tensor_offset() is relative to vk_ptr_base, but mapped host tensors need an offset relative to their Vulkan buffer.
-    if (ctx->device->uma) {
+    if (device->uma) {
         vk_buffer buf = nullptr;
         size_t off = 0;
-        ggml_vk_host_get(ctx->device, t->data, buf, off);
+        ggml_vk_host_get(device, t->data, buf, off);
         if (buf) {
             return off;
         }
     }
     return (size_t)(vk_tensor_offset(t) + t->view_offs);
+}
+
+size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
+    return ggml_vk_tensor_buffer_offset(ctx->device, t);
 }
 size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t type_size) {
     // Move the descriptor back until its distance to the tensor is divisible by the tensor type size.
@@ -9602,6 +9606,131 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
     return uint64_t(bias_sh) + iq_shmem + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
 }
 
+vk_fa_dequant_kv ggml_vk_fa_dequant_kv(const vk_device & device, const ggml_tensor * dst, bool check_offsets) {
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * v       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    // get_alloc_size can be called with tensors from untrusted sources (rpc-server)
+    if (q == nullptr || k == nullptr || v == nullptr || k->ne[2] == 0 || v->ne[2] == 0) {
+        return {};
+    }
+
+    const int64_t neq0 = q->ne[0];
+    const int64_t neq1 = q->ne[1];
+    const int64_t neq2 = q->ne[2];
+    const int64_t neq3 = q->ne[3];
+    const int64_t nek2 = k->ne[2];
+    const int64_t nek3 = k->ne[3];
+    const int64_t nev0 = v->ne[0];
+    const int64_t nev2 = v->ne[2];
+    const int64_t nev3 = v->ne[3];
+
+    const uint32_t HSK = (uint32_t)k->ne[0];
+    const uint32_t HSV = (uint32_t)v->ne[0];
+    const uint32_t KV  = kv_rows ? (uint32_t)kv_rows->ne[0] : (uint32_t)k->ne[1];
+    const uint32_t qk_ratio = (uint32_t)(neq2 / nek2);
+
+    const bool f32acc = !device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
+
+    auto is_dense_kv_cache = [](const ggml_tensor * t) {
+        return t->nb[0] == ggml_type_size(t->type) &&
+               t->nb[2] == ggml_row_size(t->type, t->ne[0]) &&
+               t->nb[1] == t->nb[2] * t->ne[2] &&
+               (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1]);
+    };
+    const bool k_quant = k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32;
+    const bool v_quant = v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_F32;
+    const bool kv_raw = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) && k->type == v->type;
+    auto tensor_aligned_with = [&](const ggml_tensor * t, uint32_t in) {
+        GGML_ASSERT(t != nullptr && in != 0);
+        return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && (!check_offsets || ggml_vk_tensor_buffer_offset(device, t) % in == 0);
+    };
+    auto vk_dev = device.get();
+    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
+    const uint32_t pv_ratio = uint32_t(neq2 / nev2);
+    const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
+    auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
+    const bool xe_fa_kv_ok = xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type) &&
+                             ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
+                              (xe_fa_decode && !kv_rows && vk_dev->architecture == INTEL_XE2));
+    auto tensor_aligned_for_xe_fa = [&](const ggml_tensor * t) {
+        if (t->type == GGML_TYPE_F16) {
+            return tensor_aligned_with(t, 16u);
+        }
+        const size_t ts = ggml_type_size(t->type);
+        return t->nb[1] % ts == 0 && t->nb[2] % ts == 0 && t->nb[3] % ts == 0 && (!check_offsets || ggml_vk_tensor_buffer_offset(device, t) % 16 == 0);
+    };
+    const bool xe_fa_candidate = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
+                                 q->type == GGML_TYPE_F32 && xe_fa_kv_ok &&
+                                 mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                                 ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
+                                 tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
+    // the xe prefill kernel reads row lists compacted into a dense scratch
+    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
+    // compact row lists in a pre-pass instead of gathering in the FA shader
+    const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
+                              (device->vendor_id == VK_VENDOR_ID_AMD ||
+                               (device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                                get_fa_tuning_params(device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, kv_rows).path == FA_COOPMAT2))));
+    // gated to AMD, except RDNA4, which regressed in benchmarks
+    const bool kv_raw_strided = (rows_compact && kv_raw && (HSK % 8) == 0 && (HSV % 8) == 0) ||
+                                (device->vendor_id == VK_VENDOR_ID_AMD &&
+                                 device->architecture != vk_device_architecture::AMD_RDNA4 &&
+                                 neq1 >= 256 &&
+                                 kv_raw &&
+                                 (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
+                                  v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
+                                 (HSK % 8) == 0 && (HSV % 8) == 0);
+    const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
+    const uint64_t k_nel = (uint64_t)HSK * nek2 * KV * (kv_rows ? neq3 : nek3);
+    const uint64_t v_nel = (uint64_t)HSV * nev2 * KV * (kv_rows ? neq3 : nev3);
+    const uint64_t k_sz = k_nel * kv_scratch_ts;
+    const uint64_t v_sz = v_nel * kv_scratch_ts;
+    const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, device->properties.limits.minStorageBufferOffsetAlignment);
+    // K and V share one scratch buffer, so the sum must fit in one allocation
+    const uint64_t dequant_kv_sz = v_scratch_offset + v_sz;
+    const bool copy_dense_kv = kv_raw_strided && !kv_rows;
+    vk_pipeline & pack_k = kv_raw_strided ? device->pipeline_fa_kv_rows_copy : device->pipeline_dequant_transpose[k->type];
+    vk_pipeline & pack_v = kv_raw_strided ? device->pipeline_fa_kv_rows_copy : device->pipeline_dequant_transpose[v->type];
+    auto pack_fits = [&](const vk_pipeline & pipeline, uint64_t n_el) {
+        return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= device->properties.limits.maxComputeWorkGroupCount[0];
+    };
+    const uint32_t cm2_min_queries = KV >= 8192 ? 512 : 1024;
+    const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
+    // Query reuse must cover the conversion and synchronization cost.
+    const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
+    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+                                is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
+                                k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
+                                k_sz <= device->properties.limits.maxStorageBufferRange &&
+                                v_sz <= device->properties.limits.maxStorageBufferRange &&
+                                dequant_kv_sz <= device->max_buffer_size &&
+                                dequant_kv_sz <= device->max_memory_allocation_size &&
+                                (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
+                                // Intel Xe1 regresses, see PR 25494
+                                (device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
+                                 (device->coopmat_support && device->architecture != vk_device_architecture::INTEL_XE1)) &&
+                                (!device->coopmat2 || cm2_dequant_kv || rows_compact);
+
+    vk_fa_dequant_kv res;
+    res.use                = use_dequant_kv;
+    res.raw_strided        = kv_raw_strided;
+    res.copy_dense         = copy_dense_kv;
+    res.xe_fa_candidate    = xe_fa_candidate;
+    res.xe_fa_decode       = xe_fa_decode;
+    res.xe_fa_rows_prefill = xe_fa_rows_prefill;
+    res.k_nel              = k_nel;
+    res.v_nel              = v_nel;
+    res.k_sz               = k_sz;
+    res.v_sz               = v_sz;
+    res.v_offset           = v_scratch_offset;
+    res.size               = dequant_kv_sz;
+    return res;
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9667,86 +9796,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
 
-    // dequant K/V once into an f16 scratch, reordered KV layout so FA can read without a stride
-    auto is_dense_kv_cache = [](const ggml_tensor * t) {
-        return t->nb[0] == ggml_type_size(t->type) &&
-               t->nb[2] == ggml_row_size(t->type, t->ne[0]) &&
-               t->nb[1] == t->nb[2] * t->ne[2] &&
-               (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1]);
-    };
-    const bool k_quant = k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32;
-    const bool v_quant = v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_F32;
-    const bool kv_raw = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) && k->type == v->type;
-    auto tensor_aligned_with = [&](const ggml_tensor * t, uint32_t in) {
-        GGML_ASSERT(t != nullptr && in != 0);
-        return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % in == 0;
-    };
+    // dequant K/V once into an f16 scratch behind dst, reordered KV layout so FA can read without a stride
+    const vk_fa_dequant_kv dkv = ggml_vk_fa_dequant_kv(ctx->device, dst, true);
     auto vk_dev = ctx->device.get();
-    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
-    const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
-    auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
-    const bool xe_fa_kv_ok = xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type) &&
-                             ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
-                              (xe_fa_decode && !kv_rows && vk_dev->architecture == INTEL_XE2));
-    auto tensor_aligned_for_xe_fa = [&](const ggml_tensor * t) {
-        if (t->type == GGML_TYPE_F16) {
-            return tensor_aligned_with(t, 16u);
-        }
-        const size_t ts = ggml_type_size(t->type);
-        return t->nb[1] % ts == 0 && t->nb[2] % ts == 0 && t->nb[3] % ts == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % 16 == 0;
-    };
-    const bool xe_fa_candidate = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
-                                 q->type == GGML_TYPE_F32 && xe_fa_kv_ok &&
-                                 mask != nullptr && mask->type == GGML_TYPE_F16 &&
-                                 ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
-                                 tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
-    // the xe prefill kernel reads row lists compacted into a dense scratch
-    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
-    // compact row lists in a pre-pass instead of gathering in the FA shader
-    const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
-                              (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
-                               (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
-                                get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, kv_rows).path == FA_COOPMAT2))));
-    // gated to AMD, except RDNA4, which regressed in benchmarks
-    const bool kv_raw_strided = (rows_compact && kv_raw && (HSK % 8) == 0 && (HSV % 8) == 0) ||
-                                (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
-                                 ctx->device->architecture != vk_device_architecture::AMD_RDNA4 &&
-                                 neq1 >= 256 &&
-                                 kv_raw &&
-                                 (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
-                                  v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
-                                 (HSK % 8) == 0 && (HSV % 8) == 0);
-    const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
-    const uint64_t k_nel = (uint64_t)HSK * nek2 * KV * (kv_rows ? neq3 : nek3);
-    const uint64_t v_nel = (uint64_t)HSV * nev2 * KV * (kv_rows ? neq3 : nev3);
-    const uint64_t k_sz = k_nel * kv_scratch_ts;
-    const uint64_t v_sz = v_nel * kv_scratch_ts;
-    const uint64_t v_scratch_offset = ROUNDUP_POW2(k_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
-    // K and V share one scratch buffer, so the sum must fit in one allocation
-    const uint64_t dequant_kv_sz = v_scratch_offset + v_sz;
-    const bool copy_dense_kv = kv_raw_strided && !kv_rows;
+    const bool xe_fa_decode = dkv.xe_fa_decode;
+    const bool xe_fa_candidate = dkv.xe_fa_candidate;
+    const bool xe_fa_rows_prefill = dkv.xe_fa_rows_prefill;
+    const bool kv_raw_strided = dkv.raw_strided;
+    const uint64_t k_nel = dkv.k_nel;
+    const uint64_t v_nel = dkv.v_nel;
+    const bool copy_dense_kv = dkv.copy_dense;
     vk_pipeline & pack_k = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[k->type];
     vk_pipeline & pack_v = kv_raw_strided ? ctx->device->pipeline_fa_kv_rows_copy : ctx->device->pipeline_dequant_transpose[v->type];
-    auto pack_fits = [&](const vk_pipeline & pipeline, uint64_t n_el) {
-        return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
-    };
-    const uint32_t cm2_min_queries = KV >= 8192 ? 512 : 1024;
-    const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
-    // Query reuse must cover the conversion and synchronization cost.
-    const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
-                                is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
-                                k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
-                                k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                dequant_kv_sz <= ctx->device->max_buffer_size &&
-                                dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
-                                (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
-                                // Intel Xe1 regresses, see PR 25494
-                                (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
-                                 (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
-                                (!ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
+    const bool use_dequant_kv = dkv.use && ggml_vk_scratch_available(ctx, dst, dkv.size);
     const bool use_kv_rows = kv_rows && !use_dequant_kv;
     const bool compact_kv = kv_rows && use_dequant_kv;
     // RDNA4 direct flip is slower on the head-major scratch
@@ -10153,20 +10216,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     if (use_dequant_kv) {
-        if (ctx->prealloc_size_x < dequant_kv_sz) {
-            ctx->prealloc_size_x = dequant_kv_sz;
-            ggml_vk_preallocate_buffers(ctx, subctx);
-        }
-        vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
-        vk_subbuffer v_dst = vk_subbuffer{ ctx->prealloc_x, v_scratch_offset, v_sz };
+        vk_subbuffer k_dst = ggml_vk_scratch_subbuffer(ctx, dst, 0,            dkv.k_sz);
+        vk_subbuffer v_dst = ggml_vk_scratch_subbuffer(ctx, dst, dkv.v_offset, dkv.v_sz);
         if (copy_dense_kv) {
             vk_pipeline cp_k = ggml_vk_get_cpy_pipeline(ctx, k, nullptr, k->type);
             vk_pipeline cp_v = ggml_vk_get_cpy_pipeline(ctx, v, nullptr, v->type);
             ggml_pipeline_request_descriptor_sets(ctx, cp_k, 1);
             ggml_pipeline_request_descriptor_sets(ctx, cp_v, 1);
-            if (ctx->prealloc_x_need_sync) {
-                ggml_vk_sync_buffers(ctx, subctx);
-            }
             auto make_pc = [](uint32_t hs, uint32_t nh, uint32_t kv, uint32_t nel) {
                 vk_op_unary_push_constants pc{};
                 pc.ne = nel;
@@ -10189,9 +10245,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         } else {
             ggml_pipeline_request_descriptor_sets(ctx, pack_k, 1);
             ggml_pipeline_request_descriptor_sets(ctx, pack_v, 1);
-            if (ctx->prealloc_x_need_sync) {
-                ggml_vk_sync_buffers(ctx, subctx);
-            }
             const uint32_t n_kv_cache = compact_kv ? (uint32_t)nek1 : 0;
             // n_cols = 1 keeps the cache's cell-major layout
             const uint32_t n_cols = compact_cell_major ? 1 : KV;
@@ -10361,9 +10414,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
     }
 
-    if (use_dequant_kv) {
-        ctx->prealloc_x_need_sync = true;
-    }
     if (use_mask_opt || use_sparse) {
         ctx->prealloc_y_need_sync = true;
     }

@@ -99,10 +99,28 @@ void deferred_memcpy(void * dst, const void * src, size_t size, std::vector<vk_s
 void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_staging_memset>* memsets = nullptr);
 
 // scratch
+// flash attention: dequant or repack K/V once into a scratch behind dst
+struct vk_fa_dequant_kv {
+    bool     use                = false; // the op wants the scratch, see ggml_vk_scratch_available()
+    bool     raw_strided        = false;
+    bool     copy_dense         = false;
+    bool     xe_fa_candidate    = false;
+    bool     xe_fa_decode       = false;
+    bool     xe_fa_rows_prefill = false;
+    uint64_t k_nel              = 0;
+    uint64_t v_nel              = 0;
+    uint64_t k_sz               = 0;
+    uint64_t v_sz               = 0;
+    uint64_t v_offset           = 0;
+    uint64_t size               = 0;
+};
+// check_offsets = false ignores the buffer offsets of K/V, so the result depends only on shapes and types
+// and is a superset of the check_offsets = true result; get_alloc_size uses false
+vk_fa_dequant_kv ggml_vk_fa_dequant_kv(const vk_device & device, const ggml_tensor * dst, bool check_offsets);
 size_t ggml_vk_scratch_offset(const vk_device & device, size_t nbytes);
 size_t ggml_vk_op_scratch_size(const vk_device & device, const ggml_tensor * dst);
 size_t ggml_vk_tensor_alloc_size(const vk_device & device, const ggml_tensor * dst);
-bool ggml_vk_scratch_available(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+bool ggml_vk_scratch_available(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, size_t size);
 vk_subbuffer ggml_vk_scratch_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, size_t offset, size_t size);
 
 // matmul
@@ -287,6 +305,7 @@ uint64_t ggml_vk_get_node_flops(const ggml_tensor * node);
 void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end);
 void ggml_vk_print_device_lost_info(const vk_device& device);
 size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
+size_t ggml_vk_tensor_buffer_offset(const vk_device & device, const ggml_tensor * t);
 size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t type_size);
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);

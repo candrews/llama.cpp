@@ -7,11 +7,17 @@ size_t ggml_vk_scratch_offset(const vk_device & device, size_t nbytes) {
 size_t ggml_vk_op_scratch_size(const vk_device & device, const ggml_tensor * dst) {
     size_t scratch = 0;
     switch (dst->op) {
+        case GGML_OP_FLASH_ATTN_EXT: {
+            const vk_fa_dequant_kv dkv = ggml_vk_fa_dequant_kv(device, dst, false);
+            if (dkv.use) {
+                scratch = dkv.size;
+            }
+        } break;
         default:
             break;
     }
     if (scratch != 0 &&
-        ggml_vk_scratch_offset(device, ggml_nbytes(dst)) + scratch > device->suballocation_block_size) {
+        ggml_vk_scratch_offset(device, ggml_nbytes(dst)) + scratch > device->max_memory_allocation_size) {
         return 0;
     }
     return scratch;
@@ -31,14 +37,21 @@ size_t ggml_vk_tensor_alloc_size(const vk_device & device, const ggml_tensor * d
     return ggml_vk_scratch_offset(device, nbytes) + scratch;
 }
 
-bool ggml_vk_scratch_available(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+// size: scratch the op needs, must not exceed what get_alloc_size reserved behind dst
+bool ggml_vk_scratch_available(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, size_t size) {
     if (dst->view_src != nullptr) {
         return false;
     }
     if (dst->buffer == nullptr || !ggml_backend_buffer_is_vk(dst->buffer)) {
         return false;
     }
-    return ggml_vk_op_scratch_size(ctx->device, dst) > 0;
+    const size_t scratch = ggml_vk_op_scratch_size(ctx->device, dst);
+    if (scratch == 0 || size > scratch) {
+        return false;
+    }
+    // meta backend (-sm tensor) reserves for the full tensor, slices may not fit
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
+    return vk_tensor_offset(dst) + ggml_vk_scratch_offset(ctx->device, ggml_nbytes(dst)) + scratch <= buf_ctx->dev_buffer->size;
 }
 
 vk_subbuffer ggml_vk_scratch_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, size_t offset, size_t size) {
